@@ -203,7 +203,8 @@ public class Watchdog extends IOUnit implements SFRModule {
       }
       case SMCLK -> {
           if (DEBUG) log("setting delay in cycles");
-          exactTargetTime = (periodic ? exactTargetTime : cpu.cycles) + delay;
+          double cycles = delay * (double) cpu.dcoFrq / cpu.smclkFrq;
+          exactTargetTime = (periodic ? exactTargetTime : cpu.cycles) + cycles;
           targetTime = (long) Math.ceil(exactTargetTime);
           cpu.scheduleCycleEvent(wdtTrigger, targetTime);
       }
