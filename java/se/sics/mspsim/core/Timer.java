@@ -375,18 +375,20 @@ public class Timer extends IOUnit {
       aclkPeriod = aclkCycles();
   }
 
-  // These assume that SMCLK runs at the CPU clock.
-
   /** CPU cycles per tick of the timer clock. */
   private double clockDivider() {
-    // External clock inputs are not emulated: count SMCLK instead.
-    int frequency = clockSource == SRC_ACLK ? cpu.aclkFrq : cpu.smclkFrq;
-    return inputDivider * (double) cpu.smclkFrq / Math.max(frequency, 1);
+    int frequency = switch (clockSource) {
+      case SRC_ACLK -> cpu.aclkFrq;
+      case SRC_MCLK -> cpu.dcoFrq;
+      // External clock inputs are not emulated: count SMCLK instead.
+      default -> cpu.smclkFrq;
+    };
+    return inputDivider * (double) cpu.dcoFrq / Math.max(frequency, 1);
   }
 
   /** CPU cycles per ACLK period. */
   private double aclkCycles() {
-    return (double) cpu.smclkFrq / Math.max(cpu.aclkFrq, 1);
+    return (double) cpu.dcoFrq / Math.max(cpu.aclkFrq, 1);
   }
 
   /** Timer clock ticks in one counting period, or 0 if the timer does not count. */
@@ -470,7 +472,7 @@ public class Timer extends IOUnit {
    */
   private void restart(long cycles, int startPhase, double fraction) {
     divider = clockDivider();
-    clockSpeed = (int) (cpu.smclkFrq / divider);
+    clockSpeed = (int) (cpu.dcoFrq / divider);
     int period = period();
     if (period > 0 && startPhase >= period) {
       startPhase = 0;
