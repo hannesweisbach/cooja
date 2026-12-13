@@ -79,6 +79,9 @@ public class Watchdog extends IOUnit implements SFRModule {
   private int delay;
   // The target time for this timer
   private long targetTime;
+  // The exact time of the next trigger, in virtual time (ACLK, VLOCLK) or
+  // cycles (SMCLK), so that the interval timer does not drift.
+  private double exactTargetTime;
 
   private enum ClockSource { SMCLK, ACLK, VLOCLK }
   private ClockSource clockSource = ClockSource.SMCLK;
@@ -93,7 +96,7 @@ public class Watchdog extends IOUnit implements SFRModule {
       if (timerMode) {
           SFR sfr = cpu.getSFR();
           sfr.setBitIFG(0, WATCHDOG_INTERRUPT_VALUE);
-          scheduleTimer();
+          scheduleTimer(true);
           if (DEBUG) log("WDT trigger - will set interrupt flag (no reset)");
       } else {
           System.out.println("WDT trigger - will reset node!");
@@ -170,7 +173,7 @@ public class Watchdog extends IOUnit implements SFRModule {
         // Start it if it should be started!
         if (wdtOn) {
           if (DEBUG) log("Setting WDTCNT to count: " + delay);
-          scheduleTimer();
+          scheduleTimer(false);
         } else {
           // Stop it and remember current "delay" left!
           wdtTrigger.remove();
@@ -184,19 +187,24 @@ public class Watchdog extends IOUnit implements SFRModule {
     }
   }
 
-  private void scheduleTimer() {
+  /**
+   * Schedules the next trigger, delay clock ticks from now, or from the last
+   * trigger if periodic.
+   */
+  private void scheduleTimer(boolean periodic) {
       switch (clockSource) {
-      case ACLK -> {
-          if (DEBUG) log("setting delay in ms (ACLK): " + 1000.0 * delay / cpu.aclkFrq);
-          targetTime = cpu.scheduleTimeEventMillis(wdtTrigger, 1000.0 * delay / cpu.aclkFrq);
-      }
-      case VLOCLK -> {
-          if (DEBUG) log("setting delay in ms (VLOCLK): " + 1000.0 * delay / VLOCLK_FREQ_HZ);
-          targetTime = cpu.scheduleTimeEventMillis(wdtTrigger, 1000.0 * delay / VLOCLK_FREQ_HZ);
+      case ACLK, VLOCLK -> {
+          int frequency = clockSource == ClockSource.ACLK ? cpu.aclkFrq : VLOCLK_FREQ_HZ;
+          if (DEBUG) log("setting delay in ms (" + clockSource + "): " + 1000.0 * delay / frequency);
+          double ticks = delay * (double) cpu.getTimeFrequency() / frequency;
+          exactTargetTime = (periodic ? exactTargetTime : cpu.getTime()) + ticks;
+          targetTime = (long) Math.ceil(exactTargetTime);
+          cpu.scheduleTimeEvent(wdtTrigger, targetTime);
       }
       case SMCLK -> {
           if (DEBUG) log("setting delay in cycles");
-          targetTime = cpu.cycles + delay;
+          exactTargetTime = (periodic ? exactTargetTime : cpu.cycles) + delay;
+          targetTime = (long) Math.ceil(exactTargetTime);
           cpu.scheduleCycleEvent(wdtTrigger, targetTime);
       }
       }

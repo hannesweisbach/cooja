@@ -601,6 +601,11 @@ public class MSP430Core extends Chip implements MSP430Constants {
     return lastCyclesTime + (long) ((vTime - lastVTime) / currentDCOFactor);
   }
 
+  /** The frequency of the virtual time returned by getTime(). */
+  public int getTimeFrequency() {
+      return bcs.getMaxDCOFrequency();
+  }
+
   // get elapsed time in seconds
   public double getTimeMillis() {
       return 1000.0 * getTime() / bcs.getMaxDCOFrequency();
