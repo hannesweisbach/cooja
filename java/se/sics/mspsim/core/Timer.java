@@ -418,7 +418,9 @@ public class Timer extends IOUnit {
     this.srcMap = config.srcMap;
     // noCompare = (srcMap.length / 4) - 1;
     noCompare = config.ccrCount;
-    if (Arrays.equals(srcMap, TIMER_Ax149)) {
+    if (config.overflowIV != 0) {
+      timerOverflow = config.overflowIV;
+    } else if (Arrays.equals(srcMap, TIMER_Ax149)) {
       timerOverflow = 0x0a;
     } else {
       timerOverflow = 0x0e;

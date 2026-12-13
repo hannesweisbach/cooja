@@ -13,9 +13,16 @@ public abstract class MSP430Config {
         public final String name;
         public final int[] srcMap;
         public final int timerIVAddr;
+        /* TxIV value for the timer overflow (TxIFG), or 0 to derive it from srcMap. */
+        public final int overflowIV;
 
         public TimerConfig(int ccr0Vec, int ccrXVec, int ccrCount, int offset,
                 int[] srcMap, String name, int tiv) {
+            this(ccr0Vec, ccrXVec, ccrCount, offset, srcMap, name, tiv, 0);
+        }
+
+        public TimerConfig(int ccr0Vec, int ccrXVec, int ccrCount, int offset,
+                int[] srcMap, String name, int tiv, int overflowIV) {
             ccr0Vector = ccr0Vec;
             ccrXVector = ccrXVec;
             this.ccrCount = ccrCount;
@@ -23,6 +30,7 @@ public abstract class MSP430Config {
             this.offset = offset;
             this.srcMap = srcMap;
             this.timerIVAddr = tiv;
+            this.overflowIV = overflowIV;
         }
     }
 
