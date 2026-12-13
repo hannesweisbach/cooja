@@ -714,6 +714,7 @@ public class Timer extends IOUnit {
     case TCCTL6: {
       int index = (iAddress - TCCTL0) / 2;
       CCR reg = ccr[index];
+      int oldSrc = reg.inputSrc;
       reg.tcctl = data;
       reg.outMode = (data >> 5) & 7;
       reg.captureOn = (data & 0x100) != 0;
@@ -743,6 +744,12 @@ public class Timer extends IOUnit {
       }
 
       updateCounter(cycles);
+      // Software capture: switching the input between GND and VCC is an edge.
+      if (reg.captureOn && src != oldSrc && (src == SRC_GND || src == SRC_VCC)
+          && (oldSrc == SRC_GND || oldSrc == SRC_VCC)
+          && (reg.capMode & (src == SRC_VCC ? CM_RISING : CM_FALLING)) != 0) {
+        reg.captureNow(cycles);
+      }
       reg.schedule(cycles);
       break;
     }
