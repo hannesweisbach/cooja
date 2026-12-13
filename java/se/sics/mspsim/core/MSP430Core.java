@@ -578,6 +578,11 @@ public class MSP430Core extends Chip implements MSP430Constants {
     lastMicrosDelta = 0;
 
     currentDCOFactor = 1.0 * bcs.getMaxDCOFrequency() / frequency;
+    // The next virtual time event was converted to cycles at the old speed.
+    if (vTimeEventQueue.eventCount > 0) {
+      nextVTimeEventCycles = convertVTime(vTimeEventQueue.nextTime);
+      nextEventCycles = Math.min(nextCycleEventCycles, nextVTimeEventCycles);
+    }
 
     if (DEBUG)
       log("Set smclkFrq: " + smclkFrq);
