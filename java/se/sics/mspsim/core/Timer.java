@@ -41,44 +41,26 @@ import se.sics.mspsim.core.EmulationLogger.WarningType;
 import se.sics.mspsim.util.Utils;
 
 /**
- * Timer.java
+ * Timer_A and Timer_B.
  * <p>
- * How should ports be connected to clock capture???
- * E.g. if port 1.2 give a signal then a capture is made on T_A[2]?!
- * (if it is configured to do that).
- * =&gt; some kind of listener on the ports ???
+ * The counter is not ticked. It is computed from the CPU cycles: at cycle
+ * counterStart the timer was at phase counterAcc of its counting period, and
+ * it advances one phase every 'divider' CPU (MCLK) cycles. The period is
+ * TxCCR0 + 1 ticks in up mode, 0x10000 ticks in continuous mode and
+ * 2 * TxCCR0 ticks in up/down mode. Compares, the overflow (TxIFG) and
+ * captures of ACLK are scheduled as cycle events at the cycle of the timer
+ * clock tick on which they happen. The count is restarted from the current
+ * phase whenever the timer clock or the period changes.
  * <p>
- * ===&gt; how do we capture the internal clocks
- * TACTL2 =&gt; ACLK if configured for that
- * - same as any port - some kind of listener that we add when
- *   the configuration is in that way.?!
- * All low-level clocks should probably be ticked by the "cpu"-loop in
- * some way, but configured by the BasicClockModule, otherwise it will
- * be too time-consuming (probably).
- * CLCK Capture needs to be moved into the CPU since it is "time-critical"...
- * Other captures (ports, etc.) could be handled separately (i think)
- * <p>
- * Several capturers can be "looking" at the same signal
- * and capture at different edges - how implement that efficiently?
- * <p>
- * ___---___---___
- * <p>
- * ==&gt; Reads might be another problem. If a loop is just checking the
- * counter it will be reading same value for a long time. Needs to "capture"
- * reads to Timers by some simple means...
+ * Capture inputs from port pins are reported by IOPort, see
+ * {@link IOPort#setTimerCapture}. Not emulated: the output units (OUTx),
+ * external timer clocks (TxCLK, INCLK, counted as SMCLK), synchronized
+ * capture (SCS), and the Timer_B counter length and compare latches.
  */
 public class Timer extends IOUnit {
 
   public static final int TBIV = 0x011e;
   public static final int TAIV = 0x012e;
-
-//  public static final int TACCR0_VECTOR = 6;
-//  // Other is on 5
-//  public static final int TACCR1_VECTOR = 5;
-//
-//  public static final int TBCCR0_VECTOR = 13;
-//  // Other is on 12
-//  public static final int TBCCR1_VECTOR = 12;
 
   public static final int TCTL = 0;
   public static final int TCCTL0 = 2;
@@ -129,23 +111,6 @@ public class Timer extends IOUnit {
   public static final int CM_FALLING = 2;
   public static final int CM_BOTH = 3;
 
-
-  // Number of cycles passed since current counter value was set
-  // useful for setting expected compare and capture times to correct time.
-  // valid for timer A
-  private final int timerOverflow;
-  private long nextTimerTrigger;
-
-  // this is used to create "tick" since last reset of the timer.
-  // it will contain the full number of ticks since that reset and
-  // is used to calculate the real counter value
-  private long counterStart;
-  private long counterAcc;
-
-  // Counter stores the current timer counter register (TR)
-  private int counter;
-  private int counterPassed;
-
   // Input map for timer A
   public static final int[] TIMER_Ax149 = {
     SRC_PORT + 0x10, SRC_ACLK, SRC_SMCLK, SRC_PORT + 0x21, // Timer
@@ -174,48 +139,68 @@ public class Timer extends IOUnit {
       "STOP", "UP", "CONT", "UPDWN"
   };
 
+  // Guards against rounding when a tick falls exactly on a cycle.
+  private static final double TICK_EPSILON = 1e-9;
 
+  private final int timerOverflow;
   private final int tiv;
-  private int inputDivider = 1;
+  private final int ccr1Vector;
+  private final int ccr0Vector;
+  private final int[] srcMap;
 
-  // If clocked by anything other than the SubMainClock at full
-  // speed this needs to be calculated for correct handling.
-  // Should be something like inputDivider * SMCLK_SPEED / CLK_SRC_SPEED;
-  private double cyclesMultiplicator = 1;
-
-  private int clockSource;
-  private int clockSpeed;
-  private int mode;
+  // Number of capture/compare registers.
+  private final int noCompare;
+  private final CCR[] ccr;
 
   // The IO registers
   private int tctl;
+  private int inputDivider = 1;
+  private int clockSource;
+  private int mode;
 
   private boolean interruptEnable;
   private boolean interruptPending;
+  private int lastTIV;
 
-  private final int ccr1Vector;
-  private final int ccr0Vector;
+  // The count: at cycle counterStart the timer was at phase counterAcc, and
+  // it advances one phase every divider CPU cycles.
+  private long counterStart;
+  private int counterAcc;
+  private double divider = 1;
+  private int clockSpeed;
 
-  // Support variables Max 7 compare regs for now (timer b)
-  private final int noCompare;
-  private final CCR[] ccr;
+  // The count at the last updateCounter(): ticks since counterStart, the
+  // fraction of the current tick that has passed, the phase in the period,
+  // and the counter register (TR).
+  private long tickIndex;
+  private double tickFraction;
+  private int phase;
+  private int counter;
+
+  // Tick (since counterStart) of the next overflow.
+  private long overflowTick;
+
+  // ACLK, for captures of ACLK edges: a rising edge was at cycle aclkStart,
+  // and one ACLK period has aclkPeriod CPU cycles.
+  private long aclkStart;
+  private double aclkPeriod = 1;
 
   /* this is class represents a capture and compare register */
   private class CCR extends TimeEvent {
       int tcctl;
       int tccr;
 
-      int expCompare;
-      int expCapInterval;
-      long expCaptureTime;
-
       int capMode;
       boolean captureOn;
       int inputSel;
       int inputSrc;
-      long cyclesLeft;
       boolean sync;
       int outMode;
+
+      // Tick (since counterStart) of the next compare, or -1.
+      long expTick = -1;
+      // ACLK half period of the next ACLK edge capture: even is rising.
+      long aclkEdge;
 
       final int interruptVector;
       final int index;
@@ -232,53 +217,53 @@ public class Timer extends IOUnit {
 
       @Override
       public void execute(long t) {
-          if (mode == STOP) {
-              return;
+          if (expTick >= 0) {
+              // TR counted to TCCRx.
+              tcctl |= CC_IFG;
+              int period = period();
+              long ticks = period == 0 ? -1 : ticksUntilCounter((int) ((expTick + counterAcc) % period), tccr);
+              expTick = ticks > 0 ? expTick + ticks : -1;
+              if (expTick >= 0) {
+                  cpu.scheduleCycleEvent(this, cycleOfTick(expTick));
+              }
+              if (DEBUG) log("COMPARE " + index + " at " + t + " TCCR: " + tccr);
+              triggerInterrupt(t);
+          } else if (capturesAclk()) {
+              // Events run after the instruction: capture at the edge.
+              captureNow(time);
+              aclkEdge += capMode == CM_BOTH ? 1 : 2;
+              cpu.scheduleCycleEvent(this, cycleOfAclkEdge(aclkEdge));
           }
-          long cycles = cpu.cycles;
-          updateCounter(cycles);
+      }
 
-          if (expCaptureTime != -1 && cycles >= expCaptureTime) {
-              /* sometimes the event seems to be triggered too early... */
-              if (counter < tccr) {
-                  if (DEBUG) log("**** Counter too small: " + counter + " vs " + tccr);
-                  int diff = tccr - counter;
-                  expCaptureTime = cycles + (long) (diff * cyclesMultiplicator);
-                  update();
+      boolean capturesAclk() {
+          return captureOn && inputSrc == SRC_ACLK && capMode != CM_NONE;
+      }
+
+      /** Schedules the next compare or ACLK capture from the current count. */
+      void schedule(long cycles) {
+          expTick = -1;
+          if (!captureOn) {
+              long ticks = ticksUntilCounter(phase, tccr);
+              if (ticks > 0) {
+                  expTick = tickIndex + ticks;
+                  cpu.scheduleCycleEvent(this, cycleOfTick(expTick));
                   return;
               }
-              if (DEBUG) {
-                  log((captureOn ? "CAPTURE: " : "COMPARE: ") + index +
-                          " Cycles: " + cycles + " expCap: " + expCaptureTime +
-                          " => ExpCR: " + Utils.hex16(expCompare) +
-                          " TR: " + counter + " CCR" + index + ": " + tccr + " pass: " +
-                          counterPassed);
-              }
-              // Set the interrupt flag...
-              tcctl |= CC_IFG;
-
-              if (captureOn) {
-                  // Write the expected capture time to the register (counter could
-                  // differ slightly)
-                  tccr = expCompare;
-                  // Update capture times... for next capture
-                  expCompare = (expCompare + expCapInterval) & 0xffff;
-                  expCaptureTime += expCapInterval * cyclesMultiplicator;
-                  if (DEBUG) {
-                      log("setting expCaptureTime to next capture: " + expCaptureTime);
-                  }
-              } else {
-                  // Update expected compare time for this compare/cap register
-                  // 0x10000 cycles... e.g. a full 16 bits wrap of the timer
-                  expCaptureTime = expCaptureTime + (long) (0x10000 * cyclesMultiplicator);
-                  if (DEBUG) {
-                      log("setting expCaptureTime to full wrap: " + expCaptureTime);
-                  }
-              }
-              /* schedule again! */
-              update();
-              triggerInterrupt(cycles);
+          } else if (capturesAclk()) {
+              aclkEdge = nextAclkEdge(cycles, capMode);
+              cpu.scheduleCycleEvent(this, cycleOfAclkEdge(aclkEdge));
+              return;
           }
+          remove();
+      }
+
+      void captureNow(long cycles) {
+          updateCounter(cycles);
+          tccr = counter;
+          tcctl |= CC_IFG;
+          if (DEBUG) log("CAPTURE " + index + " at " + cycles + " TCCR: " + tccr);
+          triggerInterrupt(cycles);
       }
 
       /* this method only takes care of the interrupt triggering! */
@@ -299,81 +284,6 @@ public class Timer extends IOUnit {
           }
       }
 
-      void updateCaptures(long cycles) {
-          int divisor = 1;
-          int frqClk = 1;
-          /* used to set next capture independent of counter when another clock is source
-           * for the capture register!
-           */
-          boolean clkSource = false;
-
-          if (clockSource == SRC_SMCLK) {
-              frqClk = cpu.smclkFrq / inputDivider;
-          } else if (clockSource == SRC_ACLK) {
-              frqClk = cpu.aclkFrq / inputDivider;
-          }
-
-          // Handle the captures...
-          if (captureOn) {
-              if (inputSrc == SRC_ACLK) {
-                  divisor = cpu.aclkFrq;
-                  clkSource = true;
-              }
-
-              if (DEBUG) {
-                  log("expCapInterval[" + index + "] frq = " +
-                          frqClk + " div = " + divisor + " SMCLK_FRQ: " + cpu.smclkFrq);
-              }
-
-              // This is used to calculate expected time before next capture of
-              // clock-edge to occur - including what value the compare reg. will get
-              expCapInterval = frqClk / divisor;
-              // This is not 100% correct - depending on clock mode I guess...
-              if (clkSource) {
-                  /* assume that this was capture recently */
-                  //            System.out.println(">>> ACLK! fixing with expCompare!!!");
-                  expCompare = (tccr + expCapInterval) & 0xffff;
-              } else {
-                  expCompare = (counter + expCapInterval) & 0xffff;
-              }
-              // This could be formulated in something other than cycles...
-              // ...??? should be multiplied with clockspeed diff also?
-              expCaptureTime = cycles + (long)(expCapInterval * cyclesMultiplicator);
-              if (DEBUG) {
-                  log("Expected compare " + index +
-                          " => " + expCompare + "  Diff: " + expCapInterval);
-                  log("Expected cap time: " + expCaptureTime + " cycMult: " + cyclesMultiplicator);
-                  log("Capture: " + captureOn);
-              }
-              update();
-          }
-      }
-
-      void update() {
-          /* schedule this capture register for update*/
-          if (expCaptureTime != -1 && expCaptureTime != time) {
-              if (DEBUG) log(cpu.cycles + ":" + ">> SCHEDULING " + getName() + " = " + tccr +
-                      " TR: " + counter + " at: " + expCaptureTime);
-              cpu.scheduleCycleEvent(this, expCaptureTime);
-          }
-      }
-
-      void timerStarted(long cycles) {
-          if (cyclesLeft != 0) {
-              expCaptureTime = cycles + cyclesLeft;
-              update();
-          }
-      }
-
-      void timerStopped(long cycles) {
-          if (expCaptureTime != -1) {
-              cyclesLeft = cycles - expCaptureTime;
-              if (cyclesLeft < 0) {
-                  cyclesLeft = 0;
-              }
-          }
-      }
-
       String info() {
           return "CCR" + index + ":" +
           "  CM: " + capNames[capMode] +
@@ -382,41 +292,29 @@ public class Timer extends IOUnit {
           "  Capture: " + captureOn +
           " IFG: " + ((tcctl & CC_IFG) > 0) + " IE: " + ((tcctl & CC_IE) > 0);
       }
-
   }
 
   private final TimeEvent counterTrigger = new TimeEvent(0, "Timer Counter Trigger") {
       @Override
       public void execute(long t) {
-          interruptPending = true;
-          /* and can be something else if mode is another... */
-          // This should be updated whenever clockspeed changes...
-          nextTimerTrigger = (long) (nextTimerTrigger + 0x10000 * cyclesMultiplicator);
-          cpu.scheduleCycleEvent(this, nextTimerTrigger);
-
-
-          if (lastTIV == 0 && interruptEnable) {
-              lastTIV = memory[tiv] = timerOverflow;
-              cpu.flagInterrupt(ccr1Vector, Timer.this, true);
+          int period = period();
+          if (period == 0) {
+              return;
           }
+          interruptPending = true;
+          overflowTick += period;
+          cpu.scheduleCycleEvent(this, cycleOfTick(overflowTick));
+          triggerOverflowInterrupt();
       }
   };
-
-  private int lastTIV;
-
-  private final int[] srcMap;
-
-  private long triggerTime;
 
   /**
    * Creates a new <code>Timer</code> instance.
    *
    */
-
   public Timer(MSP430Core cpu, int[] memory, MSP430Config.TimerConfig config) {
     super(config.name, config.name, cpu, memory, config.offset);
     this.srcMap = config.srcMap;
-    // noCompare = (srcMap.length / 4) - 1;
     noCompare = config.ccrCount;
     if (config.overflowIV != 0) {
       timerOverflow = config.overflowIV;
@@ -441,41 +339,189 @@ public class Timer extends IOUnit {
 
   @Override
   public void reset(int type) {
-
-      /* reset the capture and compare registers */
-      for (int i = 0; i < noCompare; i++) {
-          CCR reg = ccr[i];
-          reg.expCompare = -1;
-          reg.expCaptureTime = -1;
-          reg.expCapInterval = 0;
+      for (CCR reg : ccr) {
+          reg.remove();
+          reg.expTick = -1;
+          reg.aclkEdge = 0;
           reg.outMode = 0;
           reg.capMode = 0;
           reg.inputSel = 0;
-          reg.inputSrc = 0;
+          int src = 4 + reg.index * 4;
+          reg.inputSrc = src < srcMap.length ? srcMap[src] : SRC_GND;
           reg.captureOn = false;
+          reg.sync = false;
           reg.tcctl = 0;
           reg.tccr = 0;
       }
+      counterTrigger.remove();
 
       tctl = 0;
       lastTIV = 0;
       interruptEnable = false;
       interruptPending = false;
-      counter = 0;
-      counterPassed = 0;
+      clockSource = srcMap[0];
+      mode = STOP;
+      inputDivider = 1;
+      divider = 1;
+      clockSpeed = 0;
       counterStart = 0;
       counterAcc = 0;
-      clockSource = 0;
-      cyclesMultiplicator = 1;
-      mode = STOP;
-      nextTimerTrigger = 0;
-      inputDivider = 1;
+      tickIndex = 0;
+      tickFraction = 0;
+      phase = 0;
+      counter = 0;
+      overflowTick = 0;
+      aclkStart = 0;
+      aclkPeriod = aclkCycles();
+  }
+
+  // These assume that SMCLK runs at the CPU clock.
+
+  /** CPU cycles per tick of the timer clock. */
+  private double clockDivider() {
+    // External clock inputs are not emulated: count SMCLK instead.
+    int frequency = clockSource == SRC_ACLK ? cpu.aclkFrq : cpu.smclkFrq;
+    return inputDivider * (double) cpu.smclkFrq / Math.max(frequency, 1);
+  }
+
+  /** CPU cycles per ACLK period. */
+  private double aclkCycles() {
+    return (double) cpu.smclkFrq / Math.max(cpu.aclkFrq, 1);
+  }
+
+  /** Timer clock ticks in one counting period, or 0 if the timer does not count. */
+  private int period() {
+    return switch (mode) {
+      case UP -> ccr[0].tccr == 0 ? 0 : ccr[0].tccr + 1;
+      case CONTIN -> 0x10000;
+      case UPDWN -> 2 * ccr[0].tccr;
+      default -> 0;
+    };
+  }
+
+  /** The counter register (TR) at a phase of the counting period. */
+  private int counterAt(int phase) {
+    return mode == UPDWN && phase > ccr[0].tccr ? 2 * ccr[0].tccr - phase : phase;
+  }
+
+  /** Ticks from phase 'from' until the count is at phase 'to' again: 1 to period. */
+  private static long ticksBetween(int from, int to, int period) {
+    int ticks = Math.floorMod(to - from, period);
+    return ticks == 0 ? period : ticks;
+  }
+
+  /** Ticks from phase 'from' until TR counts to 'value', or -1 if it never does. */
+  private long ticksUntilCounter(int from, int value) {
+    int period = period();
+    if (period == 0 || (mode != CONTIN && value > ccr[0].tccr)) {
+      return -1;
+    }
+    long ticks = ticksBetween(from, value, period);
+    if (mode == UPDWN) {
+      // TR also counts to the value on the way down.
+      ticks = Math.min(ticks, ticksBetween(from, period - value, period));
+    }
+    return ticks;
+  }
+
+  /** The cycle on which the timer clock tick (since counterStart) happens. */
+  private long cycleOfTick(long tick) {
+    return counterStart + (long) Math.ceil(tick * divider);
+  }
+
+  /** The ACLK half period after cycles on which a capture in capMode happens. */
+  private long nextAclkEdge(long cycles, int capMode) {
+    long edge = (long) Math.floor((cycles - aclkStart) / (aclkPeriod / 2) + TICK_EPSILON) + 1;
+    if (capMode == CM_RISING && (edge & 1) != 0 || capMode == CM_FALLING && (edge & 1) == 0) {
+      edge++;
+    }
+    return edge;
+  }
+
+  private long cycleOfAclkEdge(long edge) {
+    return aclkStart + (long) Math.ceil(edge * aclkPeriod / 2);
+  }
+
+  private boolean aclkLevel(long cycles) {
+    double periods = (cycles - aclkStart) / aclkPeriod;
+    return periods - Math.floor(periods) < 0.5;
+  }
+
+  private int updateCounter(long cycles) {
+    int period = period();
+    if (period == 0) {
+      tickFraction = 0;
+      return counter;
+    }
+    double ticks = Math.max(0, (cycles - counterStart) / divider);
+    tickIndex = (long) (ticks + TICK_EPSILON);
+    tickFraction = Math.max(0, ticks - tickIndex);
+    phase = (int) ((tickIndex + counterAcc) % period);
+    counter = counterAt(phase);
+    if (DEBUG) {
+      log("Updating counter: ticks " + ticks + " mode " + modeNames[mode] + " => " + counter);
+    }
+    return counter;
+  }
+
+  /**
+   * Restarts the count at a phase of the period, with a fraction of the
+   * current tick passed, and schedules the compares and the overflow.
+   */
+  private void restart(long cycles, int startPhase, double fraction) {
+    divider = clockDivider();
+    clockSpeed = (int) (cpu.smclkFrq / divider);
+    int period = period();
+    if (period > 0 && startPhase >= period) {
+      startPhase = 0;
+    }
+    counterStart = cycles - (long) (fraction * divider);
+    counterAcc = startPhase;
+    tickIndex = 0;
+    tickFraction = fraction;
+    phase = startPhase;
+    if (period > 0) {
+      counter = counterAt(phase);
+      overflowTick = ticksBetween(phase, 0, period);
+      cpu.scheduleCycleEvent(counterTrigger, cycleOfTick(overflowTick));
+    } else {
+      counterTrigger.remove();
+    }
+    for (CCR reg : ccr) {
+      reg.schedule(cycles);
+    }
+  }
+
+  /**
+   * Called by the clock system when a clock frequency has changed: continues
+   * the count with the new timer clock speed.
+   */
+  void resetCounter(long cycles) {
+    // The count so far is at the old speed.
+    updateCounter(cycles);
+    boolean running = period() > 0;
+
+    double aclkPeriods = (cycles - aclkStart) / aclkPeriod;
+    aclkPeriod = aclkCycles();
+    aclkStart = cycles - (long) ((aclkPeriods - Math.floor(aclkPeriods)) * aclkPeriod);
+
+    restart(cycles, running ? phase : counter, tickFraction);
+    if (DEBUG) {
+      log("Counter reset at " + cycles + " divider: " + divider);
+    }
+  }
+
+  private void triggerOverflowInterrupt() {
+    if (lastTIV == 0 && interruptEnable && interruptPending) {
+      lastTIV = memory[tiv] = timerOverflow;
+      cpu.flagInterrupt(ccr1Vector, this, true);
+    }
   }
 
   // Should handle read of byte also (currently ignores that...)
   @Override
   public int read(int address, boolean word, long cycles) {
-      if (address == tiv) {
+    if (address == tiv) {
       // should clear registers for cause of interrupt (highest value)?
       // but what if a higher value have been triggered since this was
       // triggered??? -> does that matter???
@@ -550,22 +596,14 @@ public class Timer extends IOUnit {
       if (cctl >= noCompare) {
           throw new EmulationException(getName() + " Trying to write to non-existent CCTL register: " + cctl);
       }
-    // update the CCI depending on speed of clocks...
-    boolean input = false;
-    /* if ACLK we can calculate edge... */
-    if (ccr[cctl].inputSrc == SRC_ACLK) {
-      /* needs the TimerA clock speed here... */
-      int aTicks = clockSpeed / cpu.aclkFrq;
-      updateCounter(cycles);
-
-      /* only calculate this if clock runs faster than ACLK - otherwise it
-       * this will be dividing by zero...
-       */
-      if (aTicks > 0 && counter % aTicks > aTicks / 2) {
-        input = true;
-      }
-    }
-    ccr[cctl].tcctl = (ccr[cctl].tcctl & ~CC_I) | (input ? CC_I : 0);
+    CCR reg = ccr[cctl];
+    boolean input = switch (reg.inputSrc) {
+      case SRC_ACLK -> aclkLevel(cycles);
+      case SRC_VCC -> true;
+      // Port inputs are not read back yet.
+      default -> false;
+    };
+    reg.tcctl = (reg.tcctl & ~CC_I) | (input ? CC_I : 0);
   }
 
   private void resetTIV(long cycles) {
@@ -591,10 +629,7 @@ public class Timer extends IOUnit {
         ccr[i].triggerInterrupt(cycles);
     }
     /* if the timer overflow interrupt is triggering - lowest priority => signal! */
-    if (lastTIV == 0 && interruptEnable && interruptPending) {
-        lastTIV = timerOverflow;
-        cpu.flagInterrupt(ccr1Vector, this, true);
-    }
+    triggerOverflowInterrupt();
   }
 
   @Override
@@ -616,96 +651,67 @@ public class Timer extends IOUnit {
     if (DEBUG) log("write to: $" + Utils.hex(address, 4) +
             " => " + iAddress + " = " + data);
 
-
     switch (iAddress) {
-    case TR:
-      setCounter(data, cycles);
+    case TR: {
+      updateCounter(cycles);
+      double fraction = tickFraction;
+      counter = data & 0xffff;
+      restart(cycles, counter, fraction);
       break;
-    case TCTL:
+    }
+    case TCTL: {
+      // Continue from the current count with the new settings.
+      updateCounter(cycles);
+      boolean running = period() > 0;
+      int startPhase = running ? phase : counter;
+      double fraction = tickFraction;
+      int newMode = (data >> 4) & 3;
+
       inputDivider = 1 << ((data >> 6) & 3);
       clockSource = srcMap[(data >> 8) & 3];
-
-      updateCyclesMultiplicator();
-
       if ((data & TCLR) != 0) {
+        // Clears TR, the input divider and the count direction.
         counter = 0;
-        resetCounter(cycles);
-
-        for (int i = 0; i < noCompare; i++) {
-            ccr[i].updateCaptures(cycles);
-        }
+        startPhase = 0;
+        fraction = 0;
+      } else if (newMode != mode) {
+        // A new mode counts up from TR.
+        startPhase = counter;
       }
-
-      int newMode = (data >> 4) & 3;
-      if (mode == STOP && newMode != STOP) {
-        // Set the initial counter to the value that counter should have after
-        // recalculation
-        resetCounter(cycles);
-
-        // Wait until full wrap before setting the IRQ flag!
-        nextTimerTrigger = (long) (cycles + cyclesMultiplicator * ((0xffff - counter) & 0xffff));
-        if (DEBUG) {
-          log("Starting timer!");
-        }
-
-        for (int i = 0; i < noCompare; i++) {
-            ccr[i].timerStarted(cycles);
-        }
-
-        if (DEBUG) log(cpu.cycles + ": Timer started: " + counter + "  CCR1:" + ccr[1].expCaptureTime);
-
+      if (!running) {
+        fraction = 0;
       }
-      if (mode != STOP && newMode == STOP) {
-          /* call update counter to remember how many cycles that passed before this stop... */
-          updateCounter(cycles);
-          for (int i = 0; i < noCompare; i++) {
-              ccr[i].timerStopped(cycles);
-          }
-          if (DEBUG) log(cpu.cycles + ": Timer stopped: " + counter + "  CCR1:" + ccr[1].expCaptureTime);
-      }
-
-      mode = newMode;
-
-      interruptEnable = (data & 0x02) > 0;
-
       if (DEBUG) {
         log("Write:  CTL: inDiv:" + inputDivider +
                 " src: " + getSourceName(clockSource) +
-                " IEn:" + interruptEnable + " IFG: " +
-                interruptPending + " mode: " + mode +
+                " IEn:" + ((data & 0x02) != 0) + " mode: " + modeNames[newMode] +
                 ((data & TCLR) != 0 ? " CLR" : ""));
       }
-
-      // Write to the tctl.
-      tctl = data;
-      // Clear bit
-      tctl &= ~0x04;
-
+      mode = newMode;
+      interruptEnable = (data & 0x02) != 0;
+      // TCLR always reads as 0.
+      tctl = data & ~TCLR;
       // Clear interrupt pending if so requested...
       if ((data & 0x01) == 0) {
         interruptPending = false;
       }
-
-      //    updateCaptures(-1, cycles);
-      for (int i = 0; i < noCompare; i++) {
-          ccr[i].updateCaptures(cycles);
-      }
-
+      restart(cycles, startPhase, fraction);
+      triggerOverflowInterrupt();
       break;
+    }
     case TCCTL0:
     case TCCTL1:
     case TCCTL2:
     case TCCTL3:
     case TCCTL4:
     case TCCTL5:
-    case TCCTL6:
-      // Control register...
+    case TCCTL6: {
       int index = (iAddress - TCCTL0) / 2;
       CCR reg = ccr[index];
       reg.tcctl = data;
-      reg.outMode = (data >> 5)& 7;
-      reg.captureOn = (data & 0x100) > 0;
-      reg.sync = (data & 0x800) > 0;
+      reg.outMode = (data >> 5) & 7;
+      reg.captureOn = (data & 0x100) != 0;
+      reg.sync = (data & 0x800) != 0;
       reg.inputSel = (data >> 12) & 3;
       int src = srcMap[4 + index * 4 + reg.inputSel];
       reg.inputSrc = src;
@@ -721,8 +727,6 @@ public class Timer extends IOUnit {
         ioPort.setTimerCapture(this, pin, index, reg.inputSel);
       }
 
-      updateCounter(cycles);
-
       if (DEBUG) {
         log(getName() + "Write: CCTL" + index + ": => " + Utils.hex16(data) +
                 " CM: " + capNames[reg.capMode] +
@@ -732,9 +736,10 @@ public class Timer extends IOUnit {
                 " IE: " + ((data & CC_IE) != 0));
       }
 
-      reg.updateCaptures(cycles);
-//      updateCaptures(index, cycles);
+      updateCounter(cycles);
+      reg.schedule(cycles);
       break;
+    }
       // Write to compare register!
     case TCCR0:
     case TCCR1:
@@ -742,144 +747,40 @@ public class Timer extends IOUnit {
     case TCCR3:
     case TCCR4:
     case TCCR5:
-    case TCCR6:
-      // update of compare register
-      index = (iAddress - TCCR0) / 2;
+    case TCCR6: {
+      int index = (iAddress - TCCR0) / 2;
       updateCounter(cycles);
-      if (index == 0) {
-        // Reset the counter to bring it down to a smaller value...
-        // Check if up or updwn and reset if counter too high...
-        if (counter > data && (mode == UPDWN || mode == UP)) {
-          counter = 0;
-          resetCounter(cycles);
-        }
-      }
-      if (ccr[index] == null)
-          logw(WarningType.VOID_IO_WRITE, "Timer write to " + Utils.hex16(address));
-      ccr[index].tccr = data;
-
-      int diff = data - counter;
-      if (diff <= 0) {
-        // Ok we need to wrap!
-        diff += 0x10000;
-      }
       if (DEBUG) {
         log("Write: Setting compare " + index + " to " +
-                Utils.hex16(data) + " TR: " +
-                Utils.hex16(counter) + " diff: " + Utils.hex16(diff));
+                Utils.hex16(data) + " TR: " + Utils.hex16(counter));
       }
-      // Use the counterPassed information to compensate the expected capture/compare time!!!
-      ccr[index].expCaptureTime = cycles + (long)(cyclesMultiplicator * diff + 1) - counterPassed;
-      if (DEBUG && counterPassed > 0) {
-        log("Comp: " + counterPassed + " cycl: " + cycles + " TR: " +
-            counter + " CCR" + index + " = " + data + " diff = " + diff + " cycMul: " + cyclesMultiplicator + " expCyc: " +
-            ccr[index].expCaptureTime);
-      }
-      counterPassed = 0;
-      if (DEBUG) {
-        log("Cycles: " + cycles + " expCap[" + index + "]: " + ccr[index].expCaptureTime
-                + " ctr:" + counter + " data: " + data + " ~" +
-                (100 * (cyclesMultiplicator * diff * 1L) / 2500000) / 100.0 + " sec" +
-                "at cycles: " + ccr[index].expCaptureTime);
-      }
-      ccr[index].update();
-      //calculateNextEventTime(cycles);
-    }
-  }
-  private void updateCyclesMultiplicator() {
-    cyclesMultiplicator = inputDivider;
-    if (clockSource == SRC_ACLK) {
-      cyclesMultiplicator = (cyclesMultiplicator * cpu.smclkFrq) /
-      cpu.aclkFrq;
-      if (DEBUG) {
-        log("setting multiplicator to: " + cyclesMultiplicator);
-      }
-    }
-    clockSpeed = (int) (cpu.smclkFrq / cyclesMultiplicator);
-  }
-
-  void resetCounter(long cycles) {
-      double divider = 1.0;
-      if (clockSource == SRC_ACLK) {
-          // Should later be divided with DCO clock?
-          divider = 1.0 * cpu.smclkFrq / cpu.aclkFrq;
-      }
-      divider = divider * inputDivider;
-
-      // These calculations assume that we have a big counter that counts from
-      // last reset and upwards (without any roundoff errors).
-      // tick - represent the counted value since last "reset" of some kind
-      // counterAcc - represent the value of the counter at the last reset.
-      long cycctr = cycles - counterStart;
-      double tick = cycctr / divider;
-      counterPassed = (int) (divider * (tick - (long) tick));
-
-    counterStart = cycles - counterPassed;
-    // set counterACC to the last returned value (which is the same
-    // as bigCounter except that it is "moduloed" to a smaller value
-    counterAcc = counter;
-    updateCyclesMultiplicator();
-    if (DEBUG) {
-      log("Counter reset at " + cycles +  " cycMul: " + cyclesMultiplicator);
-    }
-
-    cpu.scheduleCycleEvent(counterTrigger, cycles + (long)((0x10000 - counter) * cyclesMultiplicator));
-  }
-
-  private void setCounter(int newCtr, long cycles) {
-    counter = newCtr;
-    resetCounter(cycles);
-  }
-
-  private int updateCounter(long cycles) {
-    if (mode == STOP) return counter;
-
-    // Needs to be non-integer since smclk Frq can be lower
-    // than aclk
-    /* this should be cached and changed whenever clockSource change!!! */
-    double divider = 1;
-    if (clockSource == SRC_ACLK) {
-      // Should later be divided with DCO clock?
-      divider = 1.0 * cpu.smclkFrq / cpu.aclkFrq;
-    }
-    divider = divider * inputDivider;
-
-    // These calculations assume that we have a big counter that counts from
-    // last reset and upwards (without any roundoff errors).
-    // tick - represent the counted value since last "reset" of some kind
-    // counterAcc - represent the value of the counter at the last reset.
-    long cycctr = cycles - counterStart;
-    double tick = cycctr / divider;
-    counterPassed = (int) (divider * (tick - (long) tick));
-    long bigCounter = (long) (tick + counterAcc);
-
-    switch (mode) {
-    case CONTIN:
-      counter = (int) (bigCounter & 0xffff);
-      break;
-    case UP:
-      if (ccr[0].tccr == 0) {
-        counter = 0;
-      } else {
-        counter = (int) (bigCounter % ccr[0].tccr);
-      }
-      break;
-    case UPDWN:
-      if (ccr[0].tccr == 0) {
-        counter = 0;
-      } else {
-        counter = (int) (bigCounter % (ccr[0].tccr * 2L));
-        if (counter > ccr[0].tccr) {
-          // Should back down to start again!
-          counter = 2 * ccr[0].tccr - counter;
+      if (index == 0 && (mode == UP || mode == UPDWN)) {
+        // A new period: continue from the current count.
+        boolean running = period() > 0;
+        boolean countingDown = running && mode == UPDWN && phase > ccr[0].tccr;
+        double fraction = tickFraction;
+        int startPhase;
+        if (counter > data) {
+          // Up mode rolls to zero; up/down mode counts down from the new period.
+          startPhase = mode == UP ? 0 : data;
+        } else {
+          startPhase = countingDown ? 2 * data - counter : counter;
         }
+        ccr[0].tccr = data;
+        if (data == 0) {
+          // The timer halts.
+          counter = 0;
+        }
+        restart(cycles, startPhase, fraction);
+      } else {
+        ccr[index].tccr = data;
+        ccr[index].schedule(cycles);
       }
+      break;
     }
-    if (DEBUG) {
-      log("Updating counter cycctr: " + cycctr +
-          " divider: " + divider + " mode:" + mode + " => " + counter);
+    default:
+      break;
     }
-   return counter;
   }
 
   private static String getSourceName(int source) {
@@ -913,21 +814,11 @@ public class Timer extends IOUnit {
       }
       CCR reg = ccr[ccrIndex];
       if (reg.captureOn && reg.inputSel == source) {
-          /* This is obviously a capture! */
           boolean rise = (reg.capMode & CM_RISING) != 0;
           boolean fall = (reg.capMode & CM_FALLING) != 0;
           if ((value == IOPort.PinState.HI && rise) ||
                   (value == IOPort.PinState.LOW && fall)) {
-              //      System.out.println("*** Capture on CCR_" + ccrIndex + " " + " value: " +
-              //            value);
-              // update counter values and compare register
-              updateCounter(cpu.cycles);
-              reg.tccr = counter;
-
-              // Set the interrupt flag...
-              reg.tcctl |= CC_IFG;
-              reg.triggerInterrupt(cpu.cycles);
-              /* triggerInterrupts(cpu.cycles); */
+              reg.captureNow(cpu.cycles);
           }
     }
   }
@@ -944,10 +835,8 @@ public class Timer extends IOUnit {
     }
     if (MSP430Core.debugInterrupts) {
       System.out.println(getName() + " >>>> interrupt Serviced " + lastTIV +
-          " at cycles: " + cpu.cycles + " servicing delay: " + (cpu.cycles - triggerTime));
+          " at cycles: " + cpu.cycles);
     }
-    /* old method is replaced */
-    /* triggerInterrupts(cpu.cycles); */
   }
 
   private String getName(int address) {
@@ -963,7 +852,7 @@ public class Timer extends IOUnit {
   public String info() {
       StringBuilder sb = new StringBuilder();
       sb.append("  Source: ").append(getSourceName(clockSource)).append("  Speed: ").append(clockSpeed)
-        .append(" Hz  inDiv: ").append(inputDivider).append("  Multiplier: ").append(cyclesMultiplicator).append('\n')
+        .append(" Hz  inDiv: ").append(inputDivider).append("  Cycles/tick: ").append(divider).append('\n')
         .append("  Mode: ").append(modeNames[mode]).append("  IEn: ").append(interruptEnable)
         .append("  IFG: ").append(interruptPending).append("  TR: ").append(updateCounter(cpu.cycles)).append('\n');
       for (CCR reg : ccr) {
