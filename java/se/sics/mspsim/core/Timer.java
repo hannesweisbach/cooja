@@ -103,6 +103,7 @@ public class Timer extends IOUnit {
 
   public static final int CC_I = 0x08;
   public static final int CC_IFG = 0x01; // Bit 0
+  public static final int CC_COV = 0x02; // Bit 1
   public static final int CC_IE = 0x10;  // Bit 4
   public static final int CC_TRIGGER_INT = CC_IE | CC_IFG;
 
@@ -260,6 +261,9 @@ public class Timer extends IOUnit {
 
       void captureNow(long cycles) {
           updateCounter(cycles);
+          if ((tcctl & CC_IFG) != 0) {
+              tcctl |= CC_COV;
+          }
           tccr = counter;
           tcctl |= CC_IFG;
           if (DEBUG) log("CAPTURE " + index + " at " + cycles + " TCCR: " + tccr);
