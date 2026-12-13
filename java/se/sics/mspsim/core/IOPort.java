@@ -36,7 +36,9 @@
  */
 
 package  se.sics.mspsim.core;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import se.sics.mspsim.core.EmulationLogger.WarningType;
 import se.sics.mspsim.util.Utils;
 
@@ -77,7 +79,11 @@ public class IOPort extends IOUnit {
 
     private int iv; /* low / high */
 
-    private final Timer[] timerCapture = new Timer[8];
+    /* A timer capture/compare input that is fed by one of this port's pins. */
+    private record CaptureInput(Timer timer, int ccrIndex, int input) {}
+
+    @SuppressWarnings("unchecked")
+    private final List<CaptureInput>[] timerCapture = new List[8];
 
     private IOPort ioPair;
 
@@ -169,11 +175,25 @@ public class IOPort extends IOUnit {
         portListener = PortListenerProxy.removePortListener(portListener, oldListener);
     }
 
-    public void setTimerCapture(Timer timer, int pin) {
+    /**
+     * Connects a pin of this port to a timer capture/compare input.
+     *
+     * @param timer    the timer
+     * @param pin      the pin number (0-7)
+     * @param ccrIndex the capture/compare register fed by the pin
+     * @param input    the CCIS input selection (0 = CCIxA, 1 = CCIxB)
+     */
+    public void setTimerCapture(Timer timer, int pin, int ccrIndex, int input) {
         if (DEBUG) {
-            log("Setting timer capture for pin: " + pin);
+            log("Setting timer capture for pin: " + pin + " CCR" + ccrIndex + " input: " + input);
         }
-        timerCapture[pin] = timer;
+        if (timerCapture[pin] == null) {
+            timerCapture[pin] = new ArrayList<>();
+        }
+        var captureInput = new CaptureInput(timer, ccrIndex, input);
+        if (!timerCapture[pin].contains(captureInput)) {
+            timerCapture[pin].add(captureInput);
+        }
     }
 
     private void updateIV() {
@@ -400,11 +420,9 @@ public class IOPort extends IOUnit {
             }
 
             if (timerCapture[pin] != null) {
-                /* should not be pin and 0 here
-                 * pin might need configuration and 0 can maybe also be 1?
-                 */
-                //        if (DEBUG) log("Notifying timer of changed pin value");
-                timerCapture[pin].capture(pin, 0, state);
+                for (var captureInput : timerCapture[pin]) {
+                    captureInput.timer().capture(captureInput.ccrIndex(), captureInput.input(), state);
+                }
             }
 
         }

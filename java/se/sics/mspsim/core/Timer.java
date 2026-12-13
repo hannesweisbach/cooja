@@ -702,7 +702,6 @@ public class Timer extends IOUnit {
       CCR reg = ccr[index];
       reg.tcctl = data;
       reg.outMode = (data >> 5)& 7;
-      boolean oldCapture = reg.captureOn;
       reg.captureOn = (data & 0x100) > 0;
       reg.sync = (data & 0x800) > 0;
       reg.inputSel = (data >> 12) & 3;
@@ -711,13 +710,13 @@ public class Timer extends IOUnit {
       reg.capMode = (data >> 14) & 3;
 
       /* capture a port state? */
-      if (!oldCapture && reg.captureOn && (src & SRC_PORT) != 0) {
+      if (reg.captureOn && (src & SRC_PORT) != 0) {
         int port = (src & 0xff) >> 4;
         int pin = src & 0x0f;
         IOPort ioPort = cpu.getIOUnit(IOPort.class, "P" + port);
         if (DEBUG) log("Assigning Port: " + port + " pin: " + pin +
             " for capture");
-        ioPort.setTimerCapture(this, pin);
+        ioPort.setTimerCapture(this, pin, index, reg.inputSel);
       }
 
       updateCounter(cycles);
@@ -907,8 +906,11 @@ public class Timer extends IOUnit {
    * @param source - the capture source (0/1)
    */
   public void capture(int ccrIndex, int source, IOPort.PinState value) {
+      if (ccrIndex >= noCompare) {
+          return;
+      }
       CCR reg = ccr[ccrIndex];
-      if (ccrIndex < noCompare && reg.captureOn && reg.inputSel == source) {
+      if (reg.captureOn && reg.inputSel == source) {
           /* This is obviously a capture! */
           boolean rise = (reg.capMode & CM_RISING) != 0;
           boolean fall = (reg.capMode & CM_FALLING) != 0;
