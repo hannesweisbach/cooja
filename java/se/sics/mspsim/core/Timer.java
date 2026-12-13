@@ -713,6 +713,10 @@ public class Timer extends IOUnit {
     case TCCTL5:
     case TCCTL6: {
       int index = (iAddress - TCCTL0) / 2;
+      if (index >= noCompare) {
+        logw(WarningType.VOID_IO_WRITE, getName() + " write to non-existent CCTL" + index);
+        break;
+      }
       CCR reg = ccr[index];
       int oldSrc = reg.inputSrc;
       reg.tcctl = data;
@@ -762,6 +766,10 @@ public class Timer extends IOUnit {
     case TCCR5:
     case TCCR6: {
       int index = (iAddress - TCCR0) / 2;
+      if (index >= noCompare) {
+        logw(WarningType.VOID_IO_WRITE, "Timer write to " + Utils.hex16(address));
+        break;
+      }
       updateCounter(cycles);
       if (DEBUG) {
         log("Write: Setting compare " + index + " to " +
