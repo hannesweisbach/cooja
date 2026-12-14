@@ -85,6 +85,32 @@ public class IOPort extends IOUnit {
     @SuppressWarnings("unchecked")
     private final List<CaptureInput>[] timerCapture = new List[8];
 
+    /**
+     * A module function of a pin, such as a timer output or a USI signal.
+     * The first function of a pin, in the order they were added, that is
+     * selected owns the pin.
+     */
+    public interface PinFunction {
+        /** True if the function owns the pin, given the pin's PxSEL and PxDIR bits. */
+        boolean isSelected(boolean sel, boolean dir);
+
+        /** The level that the module drives on the pin, or null if the pin is an input of the module. */
+        PinState output();
+    }
+
+    /** Is told about each change of the external level of a pin. */
+    public interface PinInputListener {
+        void pinChanged(IOPort port, int pin, PinState state);
+    }
+
+    @SuppressWarnings("unchecked")
+    private final List<PinFunction>[] pinFunctions = new List[8];
+    @SuppressWarnings("unchecked")
+    private final List<PinInputListener>[] pinInputListeners = new List[8];
+    private boolean hasPinFunctions;
+    // The pin levels last reported to the port listener.
+    private int reportedOutputs = -1;
+
     private IOPort ioPair;
 
     /**
@@ -196,6 +222,80 @@ public class IOPort extends IOUnit {
         }
     }
 
+    /** Adds a module function to a pin. Functions added first take precedence. */
+    public void addPinFunction(int pin, PinFunction function) {
+        if (pinFunctions[pin] == null) {
+            pinFunctions[pin] = new ArrayList<>();
+        }
+        pinFunctions[pin].add(function);
+        hasPinFunctions = true;
+        pinFunctionChanged();
+    }
+
+    /** Adds a listener for changes of the external level of a pin. */
+    public void addPinInputListener(int pin, PinInputListener listener) {
+        if (pinInputListeners[pin] == null) {
+            pinInputListeners[pin] = new ArrayList<>();
+        }
+        pinInputListeners[pin].add(listener);
+    }
+
+    /** The external level of a pin, as set with {@link #setPinState}. */
+    public PinState getPinState(int pin) {
+        return pinState[pin] == null ? PinState.LOW : pinState[pin];
+    }
+
+    /**
+     * The level that the MCU drives on a pin: the output of the pin's selected
+     * module function, else PxOUT if the pin is an output. Null if the MCU
+     * does not drive the pin.
+     */
+    public PinState getOutput(int pin) {
+        int bit = 1 << pin;
+        boolean dirBit = (dir & bit) != 0;
+        if (pinFunctions[pin] != null) {
+            boolean selBit = (sel & bit) != 0;
+            for (PinFunction function : pinFunctions[pin]) {
+                if (function.isSelected(selBit, dirBit)) {
+                    return function.output();
+                }
+            }
+        }
+        if (dirBit) {
+            return (out & bit) != 0 ? PinState.HI : PinState.LOW;
+        }
+        return null;
+    }
+
+    /** The value for port listeners: the driven level of each pin, 1 for a pin that the MCU does not drive. */
+    private int outputs() {
+        if (!hasPinFunctions) {
+            return out | ~dir & 0xff;
+        }
+        int value = 0;
+        for (int pin = 0; pin < 8; pin++) {
+            if (getOutput(pin) != PinState.LOW) {
+                value |= 1 << pin;
+            }
+        }
+        return value;
+    }
+
+    /** Tells the port listener the pin levels; if always is false, only if they changed. */
+    private void reportOutputs(boolean always) {
+        int value = outputs();
+        PortListener listener = portListener;
+        if (listener != null && (always || value != reportedOutputs)) {
+            listener.portWrite(this, value);
+        }
+        reportedOutputs = value;
+    }
+
+    /** Called by a module when the selection or the output of one of its pin functions changed. */
+    public void pinFunctionChanged() {
+        reportOutputs(false);
+    }
+
     private void updateIV() {
         int bitval = 0x01;
         iv = 0;
@@ -282,10 +382,7 @@ public class IOPort extends IOUnit {
         switch(function) {
         case OUT: {
             out = data;
-            PortListener listener = portListener;
-            if (listener != null) {
-                listener.portWrite(this, out | ~dir & 0xff);
-            }
+            reportOutputs(true);
             break;
         }
         case IN:
@@ -294,11 +391,7 @@ public class IOPort extends IOUnit {
             //          in = data;
         case DIR: {
             dir = data;
-            PortListener listener = portListener;
-            if (listener != null) {
-                // Any output configured pin (pin-bit = 0) should have 1 here?!
-                listener.portWrite(this, out | ~dir & 0xff);
-            }
+            reportOutputs(true);
             break;
         }
         case REN:
@@ -323,6 +416,7 @@ public class IOPort extends IOUnit {
             break;
         case SEL:
             sel = data;
+            reportOutputs(false);
             break;
         case SEL2:
             sel2 = data;
@@ -424,13 +518,18 @@ public class IOPort extends IOUnit {
                     captureInput.timer().capture(captureInput.ccrIndex(), captureInput.input(), state);
                 }
             }
+            if (pinInputListeners[pin] != null) {
+                for (PinInputListener listener : pinInputListeners[pin]) {
+                    listener.pinChanged(this, pin, state);
+                }
+            }
 
         }
     }
 
     @Override
     public void reset(int type) {
-        int oldValue = out | ~dir & 0xff;
+        int oldValue = outputs();
 
         // External pin levels (driven by chips such as Button) survive POR.
         // Initialise null entries to LOW on first reset; rebuild IN so it
@@ -454,10 +553,11 @@ public class IOPort extends IOUnit {
         cpu.flagInterrupt(interrupt, this, (ifg & ie) > 0);
 
         PortListener listener = portListener;
-        int newValue = out | ~dir & 0xff;
+        int newValue = outputs();
         if (oldValue != newValue && listener != null) {
             listener.portWrite(this, newValue);
         }
+        reportedOutputs = newValue;
     }
 
     @Override
