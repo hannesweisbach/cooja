@@ -286,6 +286,8 @@ public class MSP430Core extends Chip implements MSP430Constants {
 
     ioUnits.add(watchdog);
 
+    config.connect(this);
+
     bcs.reset(0);
   }
 

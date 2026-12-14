@@ -149,6 +149,14 @@ public abstract class MSP430Config {
 
     public abstract int setup(MSP430Core cpu, ArrayList<IOUnit> ioUnits);
 
+    /**
+     * Connects IO units to each other after all of them exist, for example
+     * timer outputs to port pins. Called after {@link #setup}, when the
+     * timers and the watchdog have been added.
+     */
+    public void connect(MSP430Core cpu) {
+    }
+
 
     public boolean isRAM(int address) {
         return address >= ramStart && address < ramStart + ramSize;

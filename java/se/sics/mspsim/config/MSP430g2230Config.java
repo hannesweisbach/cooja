@@ -39,6 +39,7 @@ import se.sics.mspsim.core.IOUnit;
 import se.sics.mspsim.core.MSP430Config;
 import se.sics.mspsim.core.MSP430Core;
 import se.sics.mspsim.core.Timer;
+import se.sics.mspsim.core.USI;
 
 /**
  * MSP430G2230: 8-pin MSP430 with 2 KB flash, 128 B RAM, Basic Clock Module+
@@ -46,7 +47,9 @@ import se.sics.mspsim.core.Timer;
  * SLAS753E).
  *
  * <p>Only P1.2, P1.5, P1.6 and P1.7 are bonded out; P1.0, P1.1, P1.3, P1.4,
- * P2.6 and P2.7 exist but have no pins. ADC10 and USI are not emulated yet.
+ * P2.6 and P2.7 exist but have no pins. The USI (SPI mode) and the Timer_A
+ * outputs drive their pins as in the pin function tables of the datasheet.
+ * ADC10 is not emulated yet.
  * The vectors below 0xFFE0 are unused, so the device is configured with 16
  * vectors, as in TI's msp430g2230.h.
  */
@@ -70,6 +73,7 @@ public class MSP430g2230Config extends MSP430Config {
     /* Vector numbers: vector v is fetched from 0xFFFE - (15 - v) * 2. */
     private static final int PORT1_VECTOR = 2;  // 0xFFE4
     private static final int PORT2_VECTOR = 3;  // 0xFFE6
+    private static final int USI_VECTOR = 4;    // 0xFFE8
     private static final int TIMERA1_VECTOR = 8;  // 0xFFF0
     private static final int TIMERA0_VECTOR = 9;  // 0xFFF2
 
@@ -93,7 +97,27 @@ public class MSP430g2230Config extends MSP430Config {
         IOPort port1 = IOPort.parseIOPort(cpu, PORT1_VECTOR, portConfig[0], null);
         ioUnits.add(port1);
         ioUnits.add(IOPort.parseIOPort(cpu, PORT2_VECTOR, portConfig[1], port1));
+
+        // USI at 0x78: SCLK on P1.5, SDO on P1.6 and SDI on P1.7. SDO and SDI
+        // also need P1SEL (SLAS753, tables 18 and 19). The USI functions are
+        // added first, so they take precedence over the timer outputs.
+        USI usi = new USI(cpu, cpu.memory, 0x78, USI_VECTOR, port1, 5, 6, 7, true);
+        cpu.setIORange(0x78, 6, usi);
+        ioUnits.add(usi);
         return 2;
+    }
+
+    @Override
+    public void connect(MSP430Core cpu) {
+        // Timer_A2 outputs: TA0.0 on P1.1 and P1.5, TA0.1 on P1.2 and P1.6
+        // (SLAS753, tables 17 to 19), with PxSEL and PxDIR set.
+        Timer timerA = cpu.getIOUnit(Timer.class);
+        IOPort port1 = cpu.getIOUnit(IOPort.class, "P1");
+        timerA.connectOutput(0, port1, 1);
+        timerA.connectOutput(0, port1, 5);
+        timerA.connectOutput(1, port1, 2);
+        timerA.connectOutput(1, port1, 6);
+        cpu.getIOUnit(USI.class).setTimer(timerA);
     }
 
     @Override

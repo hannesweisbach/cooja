@@ -2,8 +2,9 @@
  * Test firmware for the MSPSim MSP430G2230 emulation.
  *
  * The test selects a mode by patching test_mode in the loaded image before
- * the CPU starts. Each mode reports on port pins, and the capture modes also
- * store the captured timer values in captures[].
+ * the CPU starts. Each mode reports on port pins, and the capture and USI
+ * modes also store the captured timer values or received bytes in
+ * captures[].
  */
 #include <msp430.h>
 #include <stdint.h>
@@ -21,6 +22,10 @@ enum {
   MODE_UP_DOWN,       /* Up/down mode, TACCR0 = 999: P1.2 toggles on TAIFG, P1.5 on CCR1 = 500 */
   MODE_SMCLK_DIV,     /* MCLK 8 MHz, SMCLK = MCLK / 8, up mode: P1.2 toggles on TAIFG every 1000 SMCLK */
   MODE_ACLK_CAPTURE,  /* CCR0 captures rising edges of ACLK = VLO on CCI0B */
+  MODE_USI_SPI,       /* USI SPI master, SMCLK / 4, MSB first: sends spi_tx[], stores the received bytes */
+  MODE_USI_UART,      /* USI UART transmitter like a software UART: clock TA0.0 (TACCR0 = 51), 16 bit, LSB first */
+  MODE_USI_SLAVE,     /* USI SPI slave, USICKPH = 1, LPM4: sends spi_tx[], stores the received bytes */
+  MODE_PWM,           /* Timer_A up mode, TACCR0 = 999, TACCR1 = 250, OUTMOD_7 on TA0.1 (P1.2) */
 };
 
 #define CAPTURES 8
@@ -31,6 +36,10 @@ const uint8_t test_mode = 0xff;
 #define TEST_MODE (*(volatile const uint8_t *)&test_mode)
 volatile uint16_t captures[CAPTURES];
 volatile uint8_t capture_count;
+
+static const uint8_t spi_tx[] = { 0xa5, 0x3c, 0x0f };
+static const char uart_tx[] = "Hi";
+static volatile uint8_t usi_index;
 
 static void
 dco_calibrated(uint8_t bcsctl1, uint8_t dcoctl)
@@ -46,6 +55,14 @@ store_capture(uint16_t value)
   if(capture_count < CAPTURES) {
     captures[capture_count++] = value;
   }
+}
+
+/* Start bit 0, 8 data bits LSB first, stop bit 1. */
+static void
+uart_send(uint8_t c)
+{
+  USISR = 0x200 | (uint16_t)c << 1;
+  USICNT = USI16B | 10;
 }
 
 static void
@@ -136,6 +153,57 @@ main(void)
     TACTL = TASSEL_2 | MC_2 | TACLR;
     __bis_SR_register(LPM0_bits | GIE);
     break;
+  case MODE_USI_SPI:
+    dco_calibrated(CALBC1_1MHZ, CALDCO_1MHZ);
+    /* On the G2230, SDO and SDI also need P1SEL. */
+    P1SEL |= BIT6 | BIT7;
+    USICTL0 = USIPE7 | USIPE6 | USIPE5 | USIMST | USIOE | USISWRST;
+    USICTL1 = USIIE;
+    USICKCTL = USIDIV_2 | USISSEL_2;
+    USICTL0 &= ~USISWRST;
+    USISRL = spi_tx[0];
+    USICNT = 8;
+    __bis_SR_register(LPM0_bits | GIE);
+    break;
+  case MODE_USI_UART:
+    dco_calibrated(CALBC1_1MHZ, CALDCO_1MHZ);
+    /* TA0.0 toggles every 52 us: one bit per period, 9615 Bd. P1.5 shows it. */
+    P1DIR |= BIT5;
+    P1SEL |= BIT5 | BIT6;
+    TACCR0 = 51;
+    TACCTL0 = OUTMOD_4;
+    TACTL = TASSEL_2 | MC_1 | TACLR;
+    USICTL0 = USIPE6 | USIMST | USILSB | USISWRST;
+    /* Idle high: load ones through the transparent latch, then drive SDO. */
+    USISR = 0xffff;
+    USICTL0 |= USIGE | USIOE;
+    USICTL0 &= ~USIGE;
+    USICTL1 = USIIE;
+    USICKCTL = USISSEL_5;
+    USICTL0 &= ~USISWRST;
+    uart_send(uart_tx[0]);
+    __bis_SR_register(LPM0_bits | GIE);
+    break;
+  case MODE_USI_SLAVE:
+    dco_calibrated(CALBC1_1MHZ, CALDCO_1MHZ);
+    P1SEL |= BIT6 | BIT7;
+    USICTL0 = USIPE7 | USIPE6 | USIPE5 | USIOE | USISWRST;
+    USICTL1 = USICKPH | USIIE;
+    USICTL0 &= ~USISWRST;
+    USISRL = spi_tx[0];
+    USICNT = 8;
+    __bis_SR_register(LPM4_bits | GIE);
+    break;
+  case MODE_PWM:
+    dco_calibrated(CALBC1_1MHZ, CALDCO_1MHZ);
+    P1DIR |= BIT2;
+    P1SEL |= BIT2;
+    TACCR0 = 999;
+    TACCR1 = 250;
+    TACCTL1 = OUTMOD_7;
+    TACTL = TASSEL_2 | MC_1 | TACLR;
+    __bis_SR_register(LPM0_bits | GIE);
+    break;
   }
   for(;;) {
     __bis_SR_register(LPM4_bits);
@@ -182,4 +250,24 @@ port1_isr(void)
 {
   P1IFG &= ~BIT7;
   P1OUT ^= BIT6;
+}
+
+void __attribute__((interrupt(USI_VECTOR)))
+usi_isr(void)
+{
+  if(TEST_MODE == MODE_USI_UART) {
+    if(uart_tx[++usi_index] != 0) {
+      uart_send(uart_tx[usi_index]);
+    } else {
+      USICTL1 &= ~USIIE;
+    }
+    return;
+  }
+  store_capture(USISRL);
+  if(++usi_index < sizeof(spi_tx)) {
+    USISRL = spi_tx[usi_index];
+    USICNT = 8;
+  } else {
+    USICTL1 &= ~USIIE;
+  }
 }

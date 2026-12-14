@@ -62,10 +62,20 @@ class G2230NodeTest {
   private static final int MODE_UP_DOWN = 10;
   private static final int MODE_SMCLK_DIV = 11;
   private static final int MODE_ACLK_CAPTURE = 12;
+  private static final int MODE_USI_SPI = 13;
+  private static final int MODE_USI_UART = 14;
+  private static final int MODE_USI_SLAVE = 15;
+  private static final int MODE_PWM = 16;
+
+  // spi_tx[] in the firmware.
+  private static final int[] SPI_TX = { 0xa5, 0x3c, 0x0f };
 
   private static final double[] DCO = BasicClockModulePlus.G2XX_DCO_FREQUENCIES;
 
-  /** One firmware run; records P1 outputs and output directions on each port write. */
+  /**
+   * One firmware run. Records, on each report of P1 to the port listeners, P1OUT,
+   * P1DIR and the pin levels (which include the outputs of modules).
+   */
   private static final class Run {
     final MSP430 cpu;
     final MapTable map;
@@ -79,7 +89,7 @@ class G2230NodeTest {
       cpu.memory[map.getFunctionAddress("test_mode")] = mode;
       port1 = cpu.getIOUnit(IOPort.class, "P1");
       port1.addPortListener((source, data) -> changes.add(
-          new double[] { cpu.getTimeMillis(), port1.getOut(), port1.getDirection() }));
+          new double[] { cpu.getTimeMillis(), port1.getOut(), port1.getDirection(), data }));
       cpu.reset();
       // The reset is applied by the first step and clears the event queues.
       cpu.emulateOP(-1);
@@ -128,6 +138,24 @@ class G2230NodeTest {
       return times;
     }
 
+    /**
+     * The levels of a P1 pin as reported to the port listeners: the first
+     * report, then each change, as { time in ms, level }. A pin that the MCU
+     * does not drive is reported high.
+     */
+    List<double[]> levels(int pin) {
+      var levels = new ArrayList<double[]>();
+      int last = -1;
+      for (double[] change : changes) {
+        int level = ((int) change[3] >> pin) & 1;
+        if (level != last) {
+          levels.add(new double[] { change[0], level });
+          last = level;
+        }
+      }
+      return levels;
+    }
+
     int word(String symbol, int index) {
       int address = map.getFunctionAddress(symbol) + 2 * index;
       return cpu.memory[address] | (cpu.memory[address + 1] << 8);
@@ -151,6 +179,59 @@ class G2230NodeTest {
     int periods = toggles.size() - 1;
     assertEquals(expectedMillis * periods, toggles.get(periods) - toggles.get(0), toleranceMillis,
         "time of " + periods + " periods");
+  }
+
+  /** The level at a time, from {@link Run#levels}. */
+  private static int levelAt(List<double[]> levels, double millis) {
+    int level = (int) levels.get(0)[1];
+    for (double[] change : levels) {
+      if (change[0] > millis) {
+        break;
+      }
+      level = (int) change[1];
+    }
+    return level;
+  }
+
+  /** The times of the edges to a level, from {@link Run#levels}. */
+  private static List<Double> edges(List<double[]> levels, int level) {
+    var times = new ArrayList<Double>();
+    for (int i = 1; i < levels.size(); i++) {
+      if (levels.get(i)[1] == level) {
+        times.add(levels.get(i)[0]);
+      }
+    }
+    return times;
+  }
+
+  /**
+   * Decodes UART frames (8N1, LSB first). Asserts the start and stop bits and
+   * that each edge in a frame is on a bit boundary.
+   */
+  private static String decodeUart(List<double[]> levels, double bitMillis, double toleranceMillis) {
+    var text = new StringBuilder();
+    double frameEnd = Double.NEGATIVE_INFINITY;
+    for (int i = 1; i < levels.size(); i++) {
+      double time = levels.get(i)[0];
+      if (time < frameEnd) {
+        double bits = (time - (frameEnd - 9.5 * bitMillis)) / bitMillis;
+        assertEquals(Math.rint(bits) * bitMillis, bits * bitMillis, toleranceMillis,
+            "edge at " + time + " ms is not on a bit boundary");
+        continue;
+      }
+      if (levels.get(i)[1] != 0) {
+        continue;
+      }
+      assertEquals(0, levelAt(levels, time + 0.5 * bitMillis), "start bit at " + time + " ms");
+      int value = 0;
+      for (int bit = 0; bit < 8; bit++) {
+        value |= levelAt(levels, time + (bit + 1.5) * bitMillis) << bit;
+      }
+      assertEquals(1, levelAt(levels, time + 9.5 * bitMillis), "stop bit of the frame at " + time + " ms");
+      text.append((char) value);
+      frameEnd = time + 9.5 * bitMillis;
+    }
+    return text.toString();
   }
 
   /** One MCLK cycle and one tick of the emulation time base, in ms. */
@@ -310,5 +391,128 @@ class G2230NodeTest {
     int[] calibration = BasicClockModulePlus.calibrate(DCO, 1_000_000);
     assertEquals(calibration[0], run.cpu.memory[0x10FF], "CALBC1_1MHZ");
     assertEquals(calibration[1], run.cpu.memory[0x10FE], "CALDCO_1MHZ");
+  }
+
+  @Test
+  void usiSpiMasterSendsAndReceives() throws IOException {
+    var run = new Run(MODE_USI_SPI);
+    // A wire from SDO (P1.6) to SDI (P1.7).
+    run.port1.addPortListener((source, data) -> {
+      PinState sdo = run.port1.getOutput(6);
+      if (sdo != null) {
+        run.port1.setPinState(7, sdo);
+      }
+    });
+    run.runUntil(2);
+    assertEquals(SPI_TX.length, run.byteValue("capture_count"));
+    for (int i = 0; i < SPI_TX.length; i++) {
+      assertEquals(SPI_TX[i], run.word("captures", i), "received byte " + i);
+    }
+
+    // SCLK (P1.5) is SMCLK / 4 and inactive low. The pin is reported high
+    // until USIPE5 makes the USI drive it. The emulation runs due events
+    // after each instruction, so while the CPU runs (the interrupt routine
+    // loads the next byte) an edge can be late by one instruction: at most
+    // 6 MCLK cycles.
+    double mclk = calibratedFrequency(1_000_000);
+    double tolerance = 6 / mclk * 1000 + resolutionMillis(mclk);
+    var sclk = run.levels(5);
+    var rising = edges(sclk, 1);
+    var falling = edges(sclk, 0).stream().filter(t -> t > rising.get(0)).toList();
+    assertEquals(8 * SPI_TX.length, rising.size(), "rising SCLK edges");
+    assertEquals(8 * SPI_TX.length, falling.size(), "falling SCLK edges");
+    for (int i = 0; i < rising.size(); i++) {
+      assertEquals(2 / mclk * 1000, falling.get(i) - rising.get(i), tolerance, "high phase " + i);
+      if (i % 8 != 0) {
+        assertEquals(4 / mclk * 1000, rising.get(i) - rising.get(i - 1), tolerance, "period " + i);
+      } else {
+        // 8 bits: 7.5 periods from the first rising to the last falling edge.
+        assertEquals(30 / mclk * 1000, falling.get(i + 7) - rising.get(i), tolerance, "byte " + i / 8);
+      }
+    }
+    // USICKPH = 0: SDO changes on the rising edge and is valid on the falling
+    // edge. MSB first. Each SCLK edge is its own report, in order.
+    var bits = new ArrayList<Integer>();
+    int lastSclk = 1;
+    for (double[] change : run.changes) {
+      int data = (int) change[3];
+      int level = data >> 5 & 1;
+      if (lastSclk == 1 && level == 0 && bits.size() < 8 * SPI_TX.length && change[0] > rising.get(0)) {
+        bits.add(data >> 6 & 1);
+      }
+      lastSclk = level;
+    }
+    for (int i = 0; i < SPI_TX.length; i++) {
+      int value = 0;
+      for (int bit = 0; bit < 8; bit++) {
+        value = value << 1 | bits.get(8 * i + bit);
+      }
+      assertEquals(SPI_TX[i], value, "byte " + i + " on SDO");
+    }
+  }
+
+  @Test
+  void usiUartClockedByTimerOutput() throws IOException {
+    var run = new Run(MODE_USI_UART);
+    run.runUntil(5);
+    double mclk = calibratedFrequency(1_000_000);
+    double tolerance = resolutionMillis(mclk);
+    // TA0.0 on P1.5 (OUTMOD_4, TACCR0 = 51): low when P1DIR.5 is set, then it
+    // toggles every 52 SMCLK cycles.
+    var ta0 = run.levels(5);
+    assertEquals(0, ta0.get(1)[1]);
+    assertPeriod(52 / mclk * 1000, ta0.stream().skip(2).map(change -> change[0]).toList(), tolerance);
+    // USICLK follows TA0.0: one bit per period of 104 SMCLK cycles.
+    var sdo = run.levels(6);
+    assertEquals("Hi", decodeUart(sdo, 104 / mclk * 1000, tolerance));
+    assertEquals(1, sdo.get(sdo.size() - 1)[1], "the line stays at the stop bit");
+  }
+
+  @Test
+  void usiSpiSlaveShiftsOnTheExternalClock() throws IOException {
+    var run = new Run(MODE_USI_SLAVE);
+    int[] sent = { 0x5a, 0xc3, 0x81 };
+    int[] sdo = new int[sent.length];
+    double time = 1;
+    for (int i = 0; i < sent.length; i++) {
+      int index = i;
+      for (int bit = 7; bit >= 0; bit--) {
+        run.pin(time, 7, (sent[i] >> bit & 1) != 0 ? PinState.HI : PinState.LOW);
+        // USICKPH = 1: SDO is valid before the first edge, and both sides
+        // sample on the rising edge.
+        run.at(time + 0.025, () -> {
+          sdo[index] = sdo[index] << 1 | (run.port1.getOutput(6) == PinState.HI ? 1 : 0);
+          run.port1.setPinState(5, PinState.HI);
+        });
+        run.pin(time + 0.05, 5, PinState.LOW);
+        time += 0.1;
+      }
+      // Time for the interrupt routine to load the next byte.
+      time += 0.5;
+    }
+    run.runUntil(time);
+    assertEquals(sent.length, run.byteValue("capture_count"));
+    for (int i = 0; i < sent.length; i++) {
+      assertEquals(sent[i], run.word("captures", i), "received byte " + i);
+      assertEquals(SPI_TX[i], sdo[i], "byte " + i + " on SDO");
+    }
+  }
+
+  @Test
+  void timerOutputModeResetSetMakesPwm() throws IOException {
+    var run = new Run(MODE_PWM);
+    run.runUntil(10);
+    double mclk = calibratedFrequency(1_000_000);
+    double tolerance = resolutionMillis(mclk);
+    var levels = run.levels(2);
+    var rising = edges(levels, 1);
+    var falling = edges(levels, 0);
+    // OUTMOD_7: set when TAR counts to TACCR0 = 999, reset when it counts to
+    // TACCR1 = 250. High for 251 of 1000 SMCLK cycles.
+    assertPeriod(1000 / mclk * 1000, rising, tolerance);
+    for (double rise : rising) {
+      double fall = falling.stream().filter(t -> t > rise).findFirst().orElseThrow();
+      assertEquals(251 / mclk * 1000, fall - rise, tolerance, "high phase at " + rise + " ms");
+    }
   }
 }
