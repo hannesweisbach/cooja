@@ -445,6 +445,8 @@ public class IOPort extends IOUnit {
             }
         }
         dir = 0;
+        sel = 0;
+        sel2 = 0;
         ren = 0;
         ifg = 0;
         ie = 0;
