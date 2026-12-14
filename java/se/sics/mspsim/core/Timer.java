@@ -36,7 +36,9 @@
  */
 
 package se.sics.mspsim.core;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import se.sics.mspsim.core.EmulationLogger.WarningType;
 import se.sics.mspsim.util.Utils;
 
@@ -53,11 +55,18 @@ import se.sics.mspsim.util.Utils;
  * phase whenever the timer clock or the period changes.
  * <p>
  * Capture inputs from port pins are reported by IOPort, see
- * {@link IOPort#setTimerCapture}. Not emulated: the output units (OUTx),
+ * {@link IOPort#setTimerCapture}. The output units change their signal OUTx
+ * at the compares (EQUx and EQU0) as the output mode says; see
+ * {@link #addOutputListener} and {@link #connectOutput}. Not emulated:
  * external timer clocks (TxCLK, INCLK, counted as SMCLK), synchronized
  * capture (SCS), and the Timer_B counter length and compare latches.
  */
 public class Timer extends IOUnit {
+
+  /** Is told about each change of the signal OUTx of an output unit. */
+  public interface OutputListener {
+    void outputChanged(Timer timer, int ccrIndex, boolean level);
+  }
 
   public static final int TBIV = 0x011e;
   public static final int TAIV = 0x012e;
@@ -197,6 +206,9 @@ public class Timer extends IOUnit {
       int inputSrc;
       boolean sync;
       int outMode;
+      // The signal OUTx of the output unit.
+      boolean out;
+      final List<OutputListener> outputListeners = new ArrayList<>();
 
       // Tick (since counterStart) of the next compare, or -1.
       long expTick = -1;
@@ -216,6 +228,15 @@ public class Timer extends IOUnit {
           return "CCR " + index;
       }
 
+      void setOut(boolean level) {
+          if (out != level) {
+              out = level;
+              for (OutputListener listener : outputListeners) {
+                  listener.outputChanged(Timer.this, index, level);
+              }
+          }
+      }
+
       @Override
       public void execute(long t) {
           if (expTick >= 0) {
@@ -228,6 +249,7 @@ public class Timer extends IOUnit {
                   cpu.scheduleCycleEvent(this, cycleOfTick(expTick));
               }
               if (DEBUG) log("COMPARE " + index + " at " + t + " TCCR: " + tccr);
+              compareOutputs(this);
               triggerInterrupt(t);
           } else if (capturesAclk()) {
               // Events run after the instruction: capture at the edge.
@@ -358,6 +380,9 @@ public class Timer extends IOUnit {
           reg.tccr = 0;
       }
       counterTrigger.remove();
+      for (CCR reg : ccr) {
+          reg.setOut(false);
+      }
 
       tctl = 0;
       lastTIV = 0;
@@ -377,6 +402,64 @@ public class Timer extends IOUnit {
       overflowTick = 0;
       aclkStart = 0;
       aclkPeriod = aclkCycles();
+  }
+
+  /**
+   * The output units when TR counts to the TCCRx of reg (EQUx): the action of
+   * reg's output mode, and for EQU0 also the TCCR0 action of all units.
+   * Modes 2, 3, 6 and 7 are not useful for unit 0: its EQUx is EQU0.
+   */
+  private void compareOutputs(CCR reg) {
+    switch (reg.outMode) {
+      case 1, 3 -> reg.setOut(true);
+      case 2, 4, 6 -> reg.setOut(!reg.out);
+      case 5, 7 -> reg.setOut(false);
+      default -> { }
+    }
+    if (reg.index == 0) {
+      for (CCR unit : ccr) {
+        switch (unit.outMode) {
+          case 2, 3 -> unit.setOut(false);
+          case 6, 7 -> unit.setOut(true);
+          default -> { }
+        }
+      }
+    }
+  }
+
+  /** Adds a listener for the signal OUTx of output unit ccrIndex. */
+  public void addOutputListener(int ccrIndex, OutputListener listener) {
+    ccr[ccrIndex].outputListeners.add(listener);
+  }
+
+  /** The signal OUTx of output unit ccrIndex. */
+  public boolean getOutput(int ccrIndex) {
+    return ccr[ccrIndex].out;
+  }
+
+  /** The number of capture/compare registers and output units. */
+  public int getCCRCount() {
+    return noCompare;
+  }
+
+  /**
+   * Drives a port pin with output unit ccrIndex when the pin's PxSEL and
+   * PxDIR bits are set. Connect the module functions that take precedence
+   * over the timer output first.
+   */
+  public void connectOutput(int ccrIndex, IOPort port, int pin) {
+    port.addPinFunction(pin, new IOPort.PinFunction() {
+      @Override
+      public boolean isSelected(boolean sel, boolean dir) {
+        return sel && dir;
+      }
+
+      @Override
+      public IOPort.PinState output() {
+        return ccr[ccrIndex].out ? IOPort.PinState.HI : IOPort.PinState.LOW;
+      }
+    });
+    addOutputListener(ccrIndex, (timer, index, level) -> port.pinFunctionChanged());
   }
 
   /** CPU cycles per tick of the timer clock. */
@@ -721,6 +804,10 @@ public class Timer extends IOUnit {
       int oldSrc = reg.inputSrc;
       reg.tcctl = data;
       reg.outMode = (data >> 5) & 7;
+      if (reg.outMode == 0) {
+        // Output mode 0: OUTx follows the OUT bit.
+        reg.setOut((data & 0x04) != 0);
+      }
       reg.captureOn = (data & 0x100) != 0;
       reg.sync = (data & 0x800) != 0;
       reg.inputSel = (data >> 12) & 3;
