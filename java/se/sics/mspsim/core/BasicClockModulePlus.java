@@ -301,8 +301,8 @@ public class BasicClockModulePlus extends ClockSystem {
   /*
    * Writes TAG_DCO_30 and the DCO calibration constants to information
    * segment A, unless the firmware image provides that area itself.
-   * Unprogrammed memory reads as 0x00 after an ELF load and as -1 after an
-   * Intel HEX load.
+   * Unprogrammed information memory reads as 0xff (erased). 0x00 and -1
+   * also count as unprogrammed, for memory that a caller loads itself.
    */
   private void installCalibrationData(int[] memory) {
     for (int address = TAG_DCO_30_ADDRESS; address <= 0x10FF; address++) {

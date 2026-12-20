@@ -281,32 +281,39 @@ public class ELF {
   }
 
   public int[] loadPrograms(int size) {
-    var memory = new int[size];
+    return loadPrograms(new int[size]);
+  }
+
+  /**
+   * Loads the programs into memory. Bytes that no program covers keep their
+   * values.
+   */
+  public int[] loadPrograms(int[] memory) {
     for (int i = 0, n = phnum; i < n; i++) {
-      // paddr or vaddr???
-      loadBytes(memory, programs[i].offset, programs[i].paddr,
-                programs[i].fileSize, programs[i].memSize);
+      ELFProgram program = programs[i];
+      loadBytes(memory, program.offset, program.paddr, program.vaddr, program.fileSize, program.memSize);
     }
     return memory;
   }
 
-  private void loadBytes(int[] memory, int offset, int addr, int len,
-                         int fill) {
+  /*
+   * The file bytes of a program go to its load address (paddr), as a
+   * programmer writes them. The rest of its memory size (.bss) is zero at
+   * its run address (vaddr): for .data and .bss of a C program, paddr is
+   * in flash and vaddr in RAM, and the flash after .data stays erased.
+   */
+  private void loadBytes(int[] memory, int offset, int paddr, int vaddr, int len,
+                         int size) {
     if (DEBUG) {
       System.out.println("Loading " + len + " bytes into " +
-             Integer.toString(addr, 16) + " fill " + fill);
+             Integer.toString(paddr, 16) + ", " + Math.max(0, size - len) + " zeros at " +
+             Integer.toString(vaddr + len, 16));
     }
     for (int i = 0; i < len; i++) {
-      memory[addr++] = elfData[offset++] & 0xff;
+      memory[paddr + i] = elfData[offset + i] & 0xff;
     }
-    if (fill > len) {
-      int n = fill - len;
-      if (n + addr > memory.length) {
-        n = memory.length - addr;
-      }
-      for (int i = 0; i < n; i++) {
-        memory[addr++] = 0;
-      }
+    for (int address = vaddr + len; address < vaddr + size && address < memory.length; address++) {
+      memory[address] = 0;
     }
   }
 

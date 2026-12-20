@@ -252,6 +252,24 @@ class G2230NodeTest {
   }
 
   @Test
+  void loadsTheFirmwareIntoErasedFlash() throws IOException {
+    MSP430 cpu = G2230Node.makeCPU(G2230Node.makeChipConfig(), FIRMWARE);
+    // .text ends at 0xfc60; .data and .bss (0x14 bytes) run in RAM and load
+    // at 0xfc60, but have no bytes in the file: the flash there stays erased.
+    assertEquals(0xff, cpu.memory[0xfc60]);
+    assertEquals(0xff, cpu.memory[0xfc73]);
+    assertEquals(0xff, cpu.memory[0xffde]);
+    // A vector that the firmware does not set (port 2): erased.
+    assertEquals(0xff, cpu.memory[0xffe6]);
+    assertEquals(0xff, cpu.memory[0xffe7]);
+    // Information memory: erased, with the DCO calibration in segment A.
+    assertEquals(0xff, cpu.memory[0x1000]);
+    assertEquals(0x01, cpu.memory[0x10f6]);
+    // RAM: 0.
+    assertEquals(0, cpu.memory[0x0200]);
+  }
+
+  @Test
   void calibratedDco1MHz() throws IOException {
     assertCalibratedDco(1, 1_000_000);
   }

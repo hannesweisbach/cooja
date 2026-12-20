@@ -84,11 +84,34 @@ public abstract class GenericNode extends Chip implements Runnable {
     int[] memory;
     if (firmwareFile.endsWith("ihex")) { // IHEX Reading.
       memory = IHexReader.readFile(firmwareFile, config.maxMem);
+      if (memory == null) {
+        throw new IOException("cannot read " + firmwareFile);
+      }
+      // The reader marks bytes that the file does not set with -1.
+      for (int address = 0; address < memory.length; address++) {
+        if (memory[address] == -1) {
+          memory[address] = erasedValue(config, address);
+        }
+      }
     } else {
       elf = ELF.readELF(firmwareFile);
-      memory = elf.loadPrograms(config.maxMem);
+      memory = new int[config.maxMem];
+      for (int address = 0; address < memory.length; address++) {
+        memory[address] = erasedValue(config, address);
+      }
+      elf.loadPrograms(memory);
     }
     return new MSP430(config, memory, elf);
+  }
+
+  /**
+   * The value of a byte that the firmware does not set: 0xff in flash and
+   * information memory, which a programmer erases before it writes, and 0
+   * elsewhere. An interrupt vector that the firmware does not set is then
+   * 0xffff, as on a chip, not 0.
+   */
+  private static int erasedValue(MSP430Config config, int address) {
+    return config.isFlash(address) || config.isInfoMem(address) ? 0xff : 0;
   }
 
   public GenericNode(String id, MSP430 cpu) {
