@@ -903,7 +903,8 @@ public class MSP430Core extends Chip implements MSP430Constants {
     writeRegister(SR, 0); // sr & ~CPUOFF & ~SCG1 & ~OSCOFF);
 
     // Jump to the address specified in the interrupt vector
-    pc = currentSegment.read(0xfffe - (MAX_INTERRUPT - interruptMax) * 2, AccessMode.WORD, AccessType.READ);
+    // Bit 0 of the PC is always 0: a vector of 0xffff (erased flash) gives 0xfffe.
+    pc = currentSegment.read(0xfffe - (MAX_INTERRUPT - interruptMax) * 2, AccessMode.WORD, AccessType.READ) & ~1;
     writeRegister(PC, pc);
 
     servicedInterrupt = interruptMax;
